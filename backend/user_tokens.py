@@ -1,7 +1,9 @@
 """Per-user Gmail credentials and mailbox storage in Supabase."""
 
 import json
+import logging
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from time import perf_counter
 from urllib.error import HTTPError, URLError
@@ -11,6 +13,8 @@ from urllib.request import Request, urlopen
 from cryptography.fernet import Fernet, InvalidToken
 
 from .diagnostics import log_timing
+
+logger = logging.getLogger(__name__)
 
 
 class GmailAccountLimitError(RuntimeError):
@@ -79,6 +83,33 @@ def _request(method: str, path: str, payload: dict | list | None = None, prefer:
                 raise GmailAccountLimitError(
                     "You can connect up to two Gmail accounts."
                 ) from exc
+            if path.split("?", 1)[0] == "sync_state":
+                try:
+                    provider_error = json.loads(detail)
+                except (TypeError, ValueError):
+                    provider_error = {}
+                error_code = provider_error.get("code", "") if isinstance(provider_error, dict) else ""
+                error_message = provider_error.get("message", "") if isinstance(provider_error, dict) else ""
+                if not isinstance(error_code, str):
+                    error_code = ""
+                if not isinstance(error_message, str):
+                    error_message = ""
+                # Keep useful PostgREST diagnostics while avoiding logging row data,
+                # credentials, or mailbox identifiers that may appear in an error.
+                error_message = re.sub(
+                    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+                    "<id>",
+                    error_message,
+                )
+                error_message = re.sub(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", "<address>", error_message)
+                error_message = " ".join(error_message.split())[:300]
+                logger.error(
+                    "Supabase sync_state request rejected (status=%s, method=%s, code=%s, message=%s)",
+                    exc.code,
+                    method,
+                    error_code[:40] or "unavailable",
+                    error_message or "unavailable",
+                )
         raise RuntimeError("Could not safely access Supabase data.") from exc
 
 

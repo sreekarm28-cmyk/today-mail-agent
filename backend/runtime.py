@@ -4,6 +4,7 @@ import json
 import logging
 import os
 from datetime import datetime, timedelta, timezone
+from threading import Lock
 from time import perf_counter
 
 from .email_tool import (
@@ -11,6 +12,7 @@ from .email_tool import (
     ensure_user_labels,
     fetch_initial_mailbox_messages,
     fetch_gmail_history_changes,
+    get_gmail_history_id,
     prepare_initial_mailbox_sync,
     prepare_incremental_mailbox_sync,
     normalize_email_body,
@@ -54,6 +56,8 @@ from .user_tokens import (
 )
 
 logger = logging.getLogger(__name__)
+_active_mailbox_enrichments: set[tuple[str, str]] = set()
+_mailbox_enrichment_lock = Lock()
 
 
 CLASSIFICATION_TOOL = {
@@ -362,7 +366,7 @@ def _index_recent_email_bodies(
     return indexed, failed
 
 
-def _initial_sync_mailbox(user_id: str, connection_id: str) -> dict[str, int | str | bool]:
+def _initial_sync_mailbox(user_id: str, connection_id: str) -> dict:
     """Import a user's recent Gmail messages and bodies into the persistent tables once."""
     current_state = get_mailbox_sync_state(user_id, connection_id)
     if current_state and current_state.get("initial_sync_complete"):
@@ -375,25 +379,9 @@ def _initial_sync_mailbox(user_id: str, connection_id: str) -> dict[str, int | s
     if not 1 <= days <= 365:
         raise RuntimeError("EMAIL_INITIAL_SYNC_DAYS must be between 1 and 365.")
 
-    service, credentials, history_id, cutoff_ms = prepare_initial_mailbox_sync(
+    service, _, history_id, cutoff_ms = prepare_initial_mailbox_sync(
         user_id, days, connection_id
     )
-    sync_started_at = datetime.now(timezone.utc).isoformat()
-    # Save Gmail's starting history ID before listing or downloading messages.
-    save_mailbox_sync_state(
-        user_id,
-        connection_id,
-        {
-            "last_history_id": history_id,
-            "last_internal_date": cutoff_ms,
-            "initial_sync_complete": False,
-            "sync_started_at": sync_started_at,
-        },
-    )
-
-    connection = get_gmail_connection(user_id, connection_id)
-    if not connection:
-        raise RuntimeError("Connect your Gmail account before syncing the mailbox.")
 
     fetch_started = perf_counter()
     emails = fetch_initial_mailbox_messages(service, cutoff_ms)
@@ -418,31 +406,6 @@ def _initial_sync_mailbox(user_id: str, connection_id: str) -> dict[str, int | s
         body_count=len(body_rows),
     )
 
-    try:
-        _index_recent_email_bodies(
-            user_id,
-            connection_id,
-            force_email_ids=[row["id"] for row in saved_rows.values() if row.get("id")],
-        )
-    except Exception as exc:
-        logger.warning(
-            "Could not prepare recent email embeddings (%s); inbox sync will continue.",
-            type(exc).__name__,
-        )
-
-    dashboard_cutoff_ms = int(
-        (datetime.now(timezone.utc) - timedelta(hours=24)).timestamp() * 1000
-    )
-    pending = [
-        email for email in emails
-        if int(email["internal_date"]) >= dashboard_cutoff_ms
-        if saved_rows.get(email["id"], {}).get("ai_label_status") != "labeled"
-    ]
-    # The same helper stores the AI category and mirrors it to Gmail.
-    classified, classification_failures = _classify_persistent_emails(
-        user_id, connection_id, pending
-    )
-
     newest_internal_date = max(
         (email["internal_date"] for email in emails),
         default=cutoff_ms,
@@ -452,9 +415,8 @@ def _initial_sync_mailbox(user_id: str, connection_id: str) -> dict[str, int | s
         user_id,
         connection_id,
         {
+            "last_history_id": history_id,
             "initial_sync_complete": True,
-            "is_syncing": False,
-            "sync_started_at": None,
             "last_synced_at": completed_at,
             "last_internal_date": newest_internal_date,
         },
@@ -462,8 +424,9 @@ def _initial_sync_mailbox(user_id: str, connection_id: str) -> dict[str, int | s
     return {
         "status": "complete",
         "email_count": len(saved_rows),
-        "classified": classified,
-        "unlabeled": classification_failures,
+        "classified": 0,
+        "unlabeled": sum(row.get("ai_label_status") != "labeled" for row in saved_rows.values()),
+        "changed_email_ids": [row["id"] for row in saved_rows.values() if row.get("id")],
     }
 
 
@@ -485,7 +448,7 @@ def initial_sync_mailbox(
         if state and state.get("initial_sync_complete"):
             continue
         stale_before = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
-        if not acquire_mailbox_sync_lock(user_id, account_id, stale_before):
+        if not acquire_mailbox_sync_lock(user_id, account_id, stale_before, row_exists=bool(state)):
             totals["status"] = "sync_in_progress"
             continue
         try:
@@ -519,12 +482,6 @@ def _classify_persistent_emails(
                 user_id, connection_id, [email["id"] for email in batch]
             )
             assignments = classify_batch(batch)
-            assigned_emails = [email for email in batch if email["id"] in assignments]
-            saved = (
-                upsert_mailbox_emails(user_id, connection_id, assigned_emails, assignments)
-                if assigned_emails
-                else {}
-            )
         except Exception as exc:
             failed += len(batch)
             logger.warning(
@@ -534,31 +491,22 @@ def _classify_persistent_emails(
             )
             continue
 
-        missing_count = len(batch) - len(assigned_emails)
+        missing_count = len(batch) - len(assignments)
         failed += missing_count
         if missing_count:
             logger.warning(
                 "Model returned valid labels for %s of %s emails in this batch; missing emails remain retryable.",
-                len(assigned_emails),
+                len(assignments),
                 len(batch),
             )
         for email_id, category in assignments.items():
             try:
                 apply_user_label(email_id, label_ids[category], category, user_id, connection_id)
-                row = saved.get(email_id)
-                if row:
-                    existing_labels = next(
-                        (email.get("gmail_labels", []) for email in batch if email["id"] == email_id),
-                        [],
-                    )
-                    if category not in existing_labels:
-                        existing_labels.append(category)
-                    update_mailbox_email(
-                        user_id,
-                        connection_id,
-                        email_id,
-                        {"gmail_labels": existing_labels, "deleted": False},
-                    )
+                # Gmail history owns message metadata. Only update classification fields here.
+                update_mailbox_email(
+                    user_id, connection_id, email_id,
+                    {"ai_label": category, "ai_label_status": "labeled"},
+                )
                 classified += 1
             except Exception as exc:
                 failed += 1
@@ -589,26 +537,28 @@ def _history_expired(exc: Exception) -> bool:
     return getattr(getattr(exc, "resp", None), "status", None) == 404
 
 
-def _sync_one_persistent_mailbox(user_id: str, connection_id: str) -> dict[str, int | str]:
+def _sync_one_persistent_mailbox(user_id: str, connection_id: str) -> dict:
     """Sync one Gmail connection, keeping its history cursor and lock separate."""
     state = get_mailbox_sync_state(user_id, connection_id)
-    if not state or not state.get("initial_sync_complete"):
-        initial_sync_mailbox(user_id, connection_id)
-        state = get_mailbox_sync_state(user_id, connection_id)
-        if not state or not state.get("initial_sync_complete"):
-            return {"status": "initial_sync_pending", "checked": 0, "classified": 0, "failed": 0}
-
     stale_before = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
-    if not acquire_mailbox_sync_lock(user_id, connection_id, stale_before):
+    if not acquire_mailbox_sync_lock(user_id, connection_id, stale_before, row_exists=bool(state)):
         return {"status": "sync_in_progress", "checked": 0, "classified": 0, "failed": 0}
 
     completed_at = None
     try:
         state = get_mailbox_sync_state(user_id, connection_id) or {}
+        if not state.get("initial_sync_complete"):
+            initial = _initial_sync_mailbox(user_id, connection_id)
+            return {
+                "status": "success",
+                "checked": initial["email_count"],
+                "changed_email_ids": initial.get("changed_email_ids", []),
+            }
+
         saved_history_id = state.get("last_history_id")
         if not saved_history_id:
             raise RuntimeError("The saved Gmail history cursor is missing.")
-        service, _, current_history_id = prepare_incremental_mailbox_sync(user_id, connection_id)
+        service = prepare_incremental_mailbox_sync(user_id, connection_id)
 
         fallback_used = False
         try:
@@ -616,14 +566,13 @@ def _sync_one_persistent_mailbox(user_id: str, connection_id: str) -> dict[str, 
         except Exception as exc:
             if not _history_expired(exc):
                 raise
+            current_history_id = get_gmail_history_id(service)
             fallback_used = True
             overlap_ms = 5 * 60 * 1000
             last_date = int(state.get("last_internal_date") or 0)
-            if last_date:
-                cutoff_ms = max(0, last_date - overlap_ms)
-            else:
-                days = max(1, min(int(os.getenv("EMAIL_INITIAL_SYNC_DAYS", "1")), 365))
-                cutoff_ms = int((datetime.now(timezone.utc) - timedelta(days=days)).timestamp() * 1000)
+            days = max(1, min(int(os.getenv("EMAIL_INITIAL_SYNC_DAYS", "1")), 365))
+            coverage_start = datetime.now(timezone.utc) - timedelta(days=days)
+            cutoff_ms = max(int(coverage_start.timestamp() * 1000), last_date - overlap_ms)
             changed = fetch_initial_mailbox_messages(service, cutoff_ms)
             live_ids = {email["id"] for email in changed}
             changes = {
@@ -637,6 +586,7 @@ def _sync_one_persistent_mailbox(user_id: str, connection_id: str) -> dict[str, 
 
         changed_emails = changes["emails"]
         deleted_ids = changes["deleted_ids"]
+        write_started = perf_counter()
         changed_rows = {}
         if changed_emails:
             changed_rows = upsert_mailbox_emails(user_id, connection_id, changed_emails)
@@ -652,24 +602,12 @@ def _sync_one_persistent_mailbox(user_id: str, connection_id: str) -> dict[str, 
             upsert_mailbox_email_bodies(user_id, body_rows)
         if deleted_ids:
             mark_mailbox_emails_deleted(user_id, connection_id, deleted_ids)
-
-        try:
-            _index_recent_email_bodies(
-                user_id,
-                connection_id,
-                force_email_ids=[
-                    row["id"] for row in changed_rows.values() if row.get("id")
-                ],
-            )
-        except Exception as exc:
-            logger.warning(
-                "Could not prepare recent email embeddings (%s); inbox sync will continue.",
-                type(exc).__name__,
-            )
-
-        # New and retry-eligible messages use the body already saved in Supabase.
-        pending = get_unlabeled_mailbox_emails(user_id, connection_id, limit=500)
-        classified, failed = _classify_persistent_emails(user_id, connection_id, pending)
+        log_timing(
+            "mailbox.incremental_database_write",
+            write_started,
+            email_count=len(changed_rows),
+            deleted_count=len(deleted_ids),
+        )
         max_internal_date = max(
             [int(state.get("last_internal_date") or 0)]
             + [int(email["internal_date"]) for email in changed_emails]
@@ -684,25 +622,52 @@ def _sync_one_persistent_mailbox(user_id: str, connection_id: str) -> dict[str, 
         )
         completed_at = datetime.now(timezone.utc).isoformat()
         return {
-            "status": "partial" if failed else ("fallback" if fallback_used else "success"),
+            "status": "fallback" if fallback_used else "success",
             "checked": len(changed_emails),
-            "classified": classified,
-            "failed": failed,
+            "changed_email_ids": [row["id"] for row in changed_rows.values() if row.get("id")],
         }
     finally:
         release_mailbox_sync_lock(user_id, connection_id, synced_at=completed_at)
 
 
+def enrich_saved_mailbox(
+    user_id: str, connection_id: str, changed_email_ids: list[str] | None = None
+) -> tuple[int, int]:
+    """Label and index saved emails, avoiding duplicate AI work within one server process."""
+    key = (user_id, connection_id)
+    with _mailbox_enrichment_lock:
+        if key in _active_mailbox_enrichments:
+            return 0, 0
+        _active_mailbox_enrichments.add(key)
+    started = perf_counter()
+    try:
+        try:
+            _index_recent_email_bodies(user_id, connection_id, force_email_ids=changed_email_ids)
+        except Exception as exc:
+            logger.warning("Could not prepare recent email embeddings (%s).", type(exc).__name__)
+        pending = get_unlabeled_mailbox_emails(user_id, connection_id, limit=500)
+        classified, failed = _classify_persistent_emails(user_id, connection_id, pending)
+        log_timing("mailbox.enrichment", started, classified=classified, failed=failed)
+        return classified, failed
+    except Exception:
+        log_timing("mailbox.enrichment", started, status="error")
+        logger.exception("Could not classify saved emails")
+        return 0, 1
+    finally:
+        with _mailbox_enrichment_lock:
+            _active_mailbox_enrichments.discard(key)
+
+
 def sync_persistent_mailbox(
-    user_id: str, user_email: str = "", connection_id: str | None = None
-) -> dict[str, int | str]:
+    user_id: str, user_email: str = "", connection_id: str | None = None, *, enrich: bool = False
+) -> dict:
     """Sync every connected Gmail account, or only the requested connection."""
     connections = list_user_gmail_connections(user_id)
     if connection_id:
         connections = [item for item in connections if item.get("id") == connection_id]
         if not connections:
             raise RuntimeError("That Gmail account is not connected to this app user.")
-    result: dict[str, int | str] = {
+    result = {
         "status": "success", "checked": 0, "classified": 0, "failed": 0,
         "accounts_processed": 0,
     }
@@ -710,6 +675,7 @@ def sync_persistent_mailbox(
         result["status"] = "no_connections"
         return result
 
+    changed_by_connection = {}
     for connection in connections:
         try:
             one = _sync_one_persistent_mailbox(user_id, connection["id"])
@@ -718,9 +684,22 @@ def sync_persistent_mailbox(
                 result[field] += int(one.get(field, 0))
             if one.get("status") in ("partial", "sync_in_progress", "initial_sync_pending"):
                 result["status"] = "partial"
+            else:
+                changed = one.get("changed_email_ids", [])
+                if changed or enrich:
+                    changed_by_connection[connection["id"]] = changed
         except Exception:
             result["status"] = "partial"
             logger.exception("Sync failed for one Gmail connection")
+    if enrich:
+        for account_id, changed_email_ids in changed_by_connection.items():
+            classified, failed = enrich_saved_mailbox(user_id, account_id, changed_email_ids)
+            result["classified"] += classified
+            result["failed"] += failed
+            if failed:
+                result["status"] = "partial"
+    elif changed_by_connection:
+        result["changed_email_ids_by_connection"] = changed_by_connection
     return result
 
 
@@ -1389,7 +1368,7 @@ def process_scheduled_emails() -> dict[str, int | str]:
         user_id = connection["user_id"]
         try:
             sync_result = sync_persistent_mailbox(
-                user_id, connection_id=connection["connection_id"]
+                user_id, connection_id=connection["connection_id"], enrich=True
             )
             result["processed_accounts"] += 1
             result["emails_checked"] += int(sync_result.get("checked", 0))

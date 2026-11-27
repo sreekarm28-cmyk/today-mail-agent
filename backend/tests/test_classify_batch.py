@@ -99,7 +99,7 @@ def test_classify_batch_keeps_valid_assignments_when_some_are_missing_or_invalid
 def test_runtime_saves_and_applies_only_the_assignments_returned(monkeypatch):
     emails = [{"id": f"mail-{index}"} for index in range(1, 4)]
     attempted = []
-    saved_batches = []
+    saved = []
     applied = []
 
     monkeypatch.setattr(
@@ -114,24 +114,21 @@ def test_runtime_saves_and_applies_only_the_assignments_returned(monkeypatch):
     )
     monkeypatch.setattr(runtime, "classify_batch", lambda _batch: {"mail-1": "Updates"})
 
-    def fake_upsert(user_id, connection_id, batch, assignments):
-        saved_batches.append([email["id"] for email in batch])
-        return {"mail-1": {"id": "db-mail-1"}}
-
-    monkeypatch.setattr(runtime, "upsert_mailbox_emails", fake_upsert)
     monkeypatch.setattr(
         runtime,
         "apply_user_label",
         lambda email_id, *args: applied.append(email_id),
     )
-    monkeypatch.setattr(runtime, "update_mailbox_email", lambda *args: None)
+    monkeypatch.setattr(runtime, "update_mailbox_email", lambda *args: saved.append(args))
 
     classified, failed = runtime._classify_persistent_emails(
         "user-1", "connection-1", emails
     )
 
     assert attempted == ["mail-1", "mail-2", "mail-3"]
-    assert saved_batches == [["mail-1"]]
+    assert saved == [
+        ("user-1", "connection-1", "mail-1", {"ai_label": "Updates", "ai_label_status": "labeled"})
+    ]
     assert applied == ["mail-1"]
     assert (classified, failed) == (1, 2)
 
@@ -140,7 +137,7 @@ def test_partial_batch_does_not_discard_valid_emails_or_stop_later_batches(monke
     emails = [{"id": f"mail-{index}"} for index in range(1, 6)]
     attempted_batches = []
     model_batches = []
-    saved_batches = []
+    saved = []
     applied = []
     labels = [
         {"name": category, "id": f"label-{index}"}
@@ -164,18 +161,15 @@ def test_partial_batch_does_not_discard_valid_emails_or_stop_later_batches(monke
 
     monkeypatch.setattr(runtime, "classify_batch", fake_classify)
 
-    def fake_upsert(user_id, connection_id, batch, assignments):
-        ids = [email["id"] for email in batch]
-        saved_batches.append(ids)
-        return {email_id: {"id": f"db-{email_id}"} for email_id in ids}
-
-    monkeypatch.setattr(runtime, "upsert_mailbox_emails", fake_upsert)
     monkeypatch.setattr(
         runtime,
         "apply_user_label",
         lambda email_id, *args: applied.append(email_id),
     )
-    monkeypatch.setattr(runtime, "update_mailbox_email", lambda *args: None)
+    monkeypatch.setattr(
+        runtime, "update_mailbox_email",
+        lambda _user, _connection, email_id, _values: saved.append(email_id),
+    )
 
     classified, failed = runtime._classify_persistent_emails(
         "user-1", "connection-1", emails
@@ -186,7 +180,7 @@ def test_partial_batch_does_not_discard_valid_emails_or_stop_later_batches(monke
         ["mail-4", "mail-5"],
     ]
     assert attempted_batches == model_batches
-    assert saved_batches == [["mail-1"], ["mail-4", "mail-5"]]
+    assert saved == ["mail-1", "mail-4", "mail-5"]
     assert applied == ["mail-1", "mail-4", "mail-5"]
     assert (classified, failed) == (3, 2)
 
@@ -213,13 +207,6 @@ def test_model_error_in_one_batch_does_not_stop_later_batches(monkeypatch):
     monkeypatch.setattr(runtime, "classify_batch", fake_classify)
     monkeypatch.setattr(
         runtime,
-        "upsert_mailbox_emails",
-        lambda user_id, connection_id, batch, assignments: {
-            email["id"]: {"id": f"db-{email['id']}"} for email in batch
-        },
-    )
-    monkeypatch.setattr(
-        runtime,
         "apply_user_label",
         lambda email_id, *args: applied.append(email_id),
     )
@@ -244,11 +231,6 @@ def test_gmail_label_failure_keeps_email_retryable(monkeypatch):
     monkeypatch.setattr(runtime, "ensure_user_labels", lambda *args: [{"name": "Urgent Action", "id": "label-1"}])
     monkeypatch.setattr(runtime, "mark_mailbox_classification_attempted", lambda *args: None)
     monkeypatch.setattr(runtime, "classify_batch", lambda _emails: {"mail-1": "Urgent Action"})
-    monkeypatch.setattr(
-        runtime,
-        "upsert_mailbox_emails",
-        lambda *args: {"mail-1": {"id": "db-mail-1"}},
-    )
     monkeypatch.setattr(
         runtime,
         "apply_user_label",

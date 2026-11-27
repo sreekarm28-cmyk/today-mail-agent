@@ -385,12 +385,18 @@ def prepare_initial_mailbox_sync(user_id: str, days: int, connection_id: str):
     service_started = perf_counter()
     service = _gmail_service(user_id, connection_id, credentials=credentials)
     log_timing("gmail.client_ready", service_started)
-    profile = service.users().getProfile(userId="me").execute()
-    history_id = profile.get("historyId")
-    if not history_id:
-        raise RuntimeError("Gmail did not return a history ID for the initial sync.")
+    history_id = get_gmail_history_id(service)
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
-    return service, credentials, str(history_id), int(cutoff.timestamp() * 1000)
+    return service, credentials, history_id, int(cutoff.timestamp() * 1000)
+
+
+def get_gmail_history_id(service) -> str:
+    started = perf_counter()
+    history_id = service.users().getProfile(userId="me").execute().get("historyId")
+    log_timing("gmail.profile", started)
+    if not history_id:
+        raise RuntimeError("Gmail did not return a history ID.")
+    return str(history_id)
 
 
 def fetch_initial_mailbox_messages(service, cutoff_ms: int) -> list[dict]:
@@ -490,16 +496,12 @@ def fetch_initial_mailbox_messages(service, cutoff_ms: int) -> list[dict]:
 
 
 def prepare_incremental_mailbox_sync(user_id: str, connection_id: str):
-    """Return a Gmail client and the current cursor used for history fallback."""
+    """Build a Gmail client for a mailbox with a saved history cursor."""
     credentials = _credentials(user_id, connection_id)
     started = perf_counter()
     service = _gmail_service(user_id, connection_id, credentials=credentials)
     log_timing("gmail.client_ready", started)
-    profile = service.users().getProfile(userId="me").execute()
-    history_id = profile.get("historyId")
-    if not history_id:
-        raise RuntimeError("Gmail did not return a history ID.")
-    return service, credentials, str(history_id)
+    return service
 
 
 def fetch_gmail_history_changes(service, start_history_id: str) -> dict:
@@ -539,6 +541,8 @@ def fetch_gmail_history_changes(service, start_history_id: str) -> dict:
         changed_count=len(changed_ids),
         deleted_count=len(deleted_ids),
     )
+    if not changed_ids:
+        return {"history_id": latest_history_id, "emails": [], "deleted_ids": sorted(deleted_ids)}
 
     label_started = perf_counter()
     labels = service.users().labels().list(userId="me").execute().get("labels", [])
@@ -552,16 +556,10 @@ def fetch_gmail_history_changes(service, start_history_id: str) -> dict:
     emails = []
     not_found = set()
     content_started = perf_counter()
-    for gmail_id in sorted(changed_ids):
-        try:
-            message_data = service.users().messages().get(
-                userId="me", id=gmail_id, format="raw"
-            ).execute()
-        except Exception as exc:
-            if getattr(getattr(exc, "resp", None), "status", None) == 404:
-                not_found.add(gmail_id)
-                continue
-            raise
+    for gmail_id, message_data in _iter_changed_gmail_messages(service, sorted(changed_ids)):
+        if message_data is None:
+            not_found.add(gmail_id)
+            continue
         raw = message_data.get("raw")
         internal_ms = message_data.get("internalDate")
         if not raw or not internal_ms:
@@ -597,6 +595,31 @@ def fetch_gmail_history_changes(service, start_history_id: str) -> dict:
         "emails": emails,
         "deleted_ids": sorted(deleted_ids),
     }
+
+
+def _iter_changed_gmail_messages(service, message_ids: list[str]):
+    """Fetch changed Gmail messages in batches and preserve per-message 404s."""
+    for offset in range(0, len(message_ids), GMAIL_RAW_BATCH_SIZE):
+        ids = message_ids[offset : offset + GMAIL_RAW_BATCH_SIZE]
+        results = {}
+        failures = []
+
+        def save_result(message_id, response, error):
+            if error is not None and getattr(getattr(error, "resp", None), "status", None) != 404:
+                failures.append(error)
+            results[message_id] = response if error is None else None
+
+        batch = service.new_batch_http_request(callback=save_result)
+        for message_id in ids:
+            batch.add(
+                service.users().messages().get(userId="me", id=message_id, format="raw"),
+                request_id=message_id,
+            )
+        batch.execute()
+        if failures:
+            raise failures[0]
+        for message_id in ids:
+            yield message_id, results[message_id]
 
 
 def ensure_user_labels(

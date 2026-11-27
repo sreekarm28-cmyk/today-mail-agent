@@ -209,16 +209,19 @@ def save_mailbox_sync_state(user_id: str, connection_id: str, values: dict) -> N
     )
 
 
-def acquire_mailbox_sync_lock(user_id: str, connection_id: str, stale_before: str) -> bool:
+def acquire_mailbox_sync_lock(
+    user_id: str, connection_id: str, stale_before: str, *, row_exists: bool = False
+) -> bool:
     """Atomically claim this mailbox's sync row; reclaim only an old stuck lock."""
     user_filter = quote(user_id, safe="")
     connection_filter = quote(connection_id, safe="")
-    _request(
-        "POST",
-        "sync_state?on_conflict=connection_id",
-        {"user_id": user_id, "connection_id": connection_id},
-        prefer="resolution=ignore-duplicates,return=minimal",
-    )
+    if not row_exists:
+        _request(
+            "POST",
+            "sync_state?on_conflict=connection_id",
+            {"user_id": user_id, "connection_id": connection_id},
+            prefer="resolution=ignore-duplicates,return=minimal",
+        )
     rows = _request(
         "PATCH",
         "sync_state?user_id=eq." + user_filter
@@ -261,7 +264,6 @@ def upsert_mailbox_emails(
     user_id: str,
     connection_id: str,
     emails: list[dict],
-    classifications: dict[str, str] | None = None,
 ) -> dict[str, dict]:
     """Upsert email metadata and return Gmail-ID to database-row mappings."""
     if not emails:
@@ -280,11 +282,6 @@ def upsert_mailbox_emails(
             "gmail_labels": email.get("gmail_labels", []),
             "deleted": "TRASH" in email.get("gmail_labels", []),
         }
-        if classifications is not None:
-            category = classifications.get(email["id"])
-            row["ai_label"] = category
-            row["ai_label_status"] = "labeled" if category else "unlabeled"
-            row["classification_attempted_at"] = datetime.now(timezone.utc).isoformat()
         rows.append(row)
 
     result_by_gmail_id = {}

@@ -217,12 +217,17 @@ async function apiFetch(path, options = {}) {
   return fetch(path, { ...options, headers });
 }
 
-async function updateGmailStatus() {
+async function updateGmailStatus(savedAccounts) {
   if (!currentSession) return;
+  const requestUserId = activeUserId;
   try {
-    const response = await apiFetch("/api/gmail/status");
-    const payload = await response.json();
-    if (!response.ok) throw new Error(payload.detail || "Could not check Gmail connection.");
+    let payload = { accounts: savedAccounts };
+    if (!Array.isArray(savedAccounts)) {
+      const response = await apiFetch("/api/gmail/status");
+      payload = await response.json();
+      if (!response.ok) throw new Error(payload.detail || "Could not check Gmail connection.");
+    }
+    if (activeUserId !== requestUserId) return;
     gmailAccounts = Array.isArray(payload.accounts) ? payload.accounts : (
       payload.connected && payload.email
         ? [{ id: "legacy", email: payload.email }]
@@ -271,6 +276,7 @@ async function updateGmailStatus() {
     }
     renderDashboard();
   } catch (error) {
+    if (activeUserId !== requestUserId) return;
     gmailStatus.textContent = error.message || "Could not check Gmail connection.";
     gmailConnected = false;
     gmailAccounts = [];
@@ -384,6 +390,7 @@ async function loadDatabaseEmails(signal) {
   } else {
     loadingState.hidden = true;
   }
+  return payload;
 }
 
 async function syncEmails() {
@@ -422,7 +429,9 @@ async function syncEmails() {
     if (Array.isArray(payload.accounts)) gmailAccounts = payload.accounts;
     renderDashboard();
     lastSyncAt = Date.now();
-    syncStatus.textContent = "Saved inbox updated.";
+    syncStatus.textContent = payload.sync_status === "partial"
+      ? "Showing saved emails. Gmail refresh will retry."
+      : "Saved inbox updated.";
     gmailStatus.textContent = "Gmail connected";
     connectionNote.textContent = "Gmail connected";
   } catch (error) {
@@ -448,20 +457,20 @@ async function syncEmails() {
 async function startDashboard(userId) {
   if (dashboardLoadedUserId === userId) return;
   dashboardLoadedUserId = userId;
-  void loadReminders();
   loadingState.hidden = false;
   emptyState.hidden = true;
   syncStatus.hidden = false;
   syncStatus.textContent = "Loading saved emails…";
-  const databaseLoad = loadDatabaseEmails().catch(() => {});
-  const gmailStatusCheck = updateGmailStatus();
-  await Promise.all([databaseLoad, gmailStatusCheck]);
+  const savedInbox = await loadDatabaseEmails().catch(() => null);
+  if (dashboardLoadedUserId !== userId) return;
+  await updateGmailStatus(savedInbox?.accounts);
   if (dashboardLoadedUserId !== userId) return;
   syncStatus.textContent = emails.length
     ? "Showing your saved inbox…"
     : "Loading your mailbox…";
-  if (gmailConnected) await syncEmails();
-  else loadingState.hidden = true;
+  const gmailSync = syncEmails();
+  if (!gmailConnected) loadingState.hidden = true;
+  void loadReminders();
   if (!autoSyncTimer) {
     autoSyncTimer = window.setInterval(() => {
       if (document.visibilityState === "visible") void syncEmails();
@@ -476,6 +485,7 @@ async function startDashboard(userId) {
       }
     });
   }
+  await gmailSync;
 }
 
 function showError(message) {
@@ -1504,7 +1514,11 @@ async function summarizeEmail(email, button) {
 }
 
 connectButton.addEventListener("click", connectGmail);
-inboxNav.addEventListener("click", () => showPage("inbox"));
+inboxNav.addEventListener("click", () => {
+  const returningToInbox = inboxView.hidden;
+  showPage("inbox");
+  if (returningToInbox) void syncEmails();
+});
 askAiNav.addEventListener("click", () => showPage("ask-ai"));
 remindersNav.addEventListener("click", () => showPage("reminders"));
 document.querySelectorAll(".reminder-tab").forEach((tab) => {

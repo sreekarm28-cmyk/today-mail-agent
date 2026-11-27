@@ -11,7 +11,7 @@ from time import perf_counter
 from typing import Literal
 from uuid import UUID, uuid4
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 from slowapi import Limiter, _rate_limit_exceeded_handler
@@ -32,6 +32,7 @@ from .email_tool import (
 from .runtime import (
     CLASSIFICATION_CATEGORIES,
     answer_question_about_recent_emails,
+    enrich_saved_mailbox,
     initial_sync_mailbox,
     process_scheduled_emails,
     create_reply_draft,
@@ -228,14 +229,17 @@ def _require_app_user(
         f"{url}/auth/v1/user",
         headers={"apikey": anon_key, "Authorization": authorization},
     )
+    auth_started = perf_counter()
     try:
         with urllib.request.urlopen(auth_request, timeout=10) as response:
             user = json.loads(response.read().decode("utf-8"))
     except (urllib.error.URLError, ValueError) as exc:
+        log_timing("supabase.auth", auth_started, status="error", error_type=type(exc).__name__)
         raise HTTPException(status_code=401, detail="Your sign-in has expired. Please sign in again.") from exc
     if not isinstance(user, dict) or not user.get("id"):
         raise HTTPException(status_code=401, detail="Your sign-in is not valid.")
     request.state.app_user_id = user["id"]
+    log_timing("supabase.auth", auth_started)
     return user
 
 
@@ -555,19 +559,27 @@ def dashboard_emails(user: dict | None = Depends(_require_app_user)) -> dict:
 
 
 @app.post("/api/mailbox/initial-sync")
-def initial_mailbox_sync(user: dict | None = Depends(_require_app_user)) -> dict:
+def initial_mailbox_sync(
+    background_tasks: BackgroundTasks, user: dict | None = Depends(_require_app_user)
+) -> dict:
     """Run the first persistent mailbox import for the signed-in app user."""
     if not user:
         raise HTTPException(status_code=401, detail="Sign in to sync your mailbox.")
     try:
-        return initial_sync_mailbox(user["id"])
+        result = initial_sync_mailbox(user["id"])
+        if result.get("email_count"):
+            for account in list_user_gmail_connections(user["id"]):
+                background_tasks.add_task(enrich_saved_mailbox, user["id"], account["id"])
+        return result
     except Exception as exc:
         logger.exception("Could not complete initial mailbox sync")
         raise HTTPException(status_code=400, detail="Could not sync your mailbox. Please try again.") from exc
 
 
 @app.post("/api/dashboard/sync")
-def sync_dashboard_emails(user: dict | None = Depends(_require_app_user)) -> dict:
+def sync_dashboard_emails(
+    background_tasks: BackgroundTasks, user: dict | None = Depends(_require_app_user)
+) -> dict:
     """Sync Gmail history into Supabase, then return saved emails from Supabase."""
     started = perf_counter()
     if not user:
@@ -579,6 +591,17 @@ def sync_dashboard_emails(user: dict | None = Depends(_require_app_user)) -> dic
         dashboard_items = get_persistent_emails(user["id"])
         for item in dashboard_items:
             item["account_email"] = account_emails.get(item.get("connection_id"), "")
+        changed_ids_by_connection = sync_result.get("changed_email_ids_by_connection", {})
+        pending_accounts = {
+            item["connection_id"] for item in dashboard_items
+            if item.get("connection_id") and item.get("ai_label_status") in ("unlabeled", "failed")
+        }
+        for account_id in account_emails:
+            if account_id in changed_ids_by_connection or account_id in pending_accounts:
+                background_tasks.add_task(
+                    enrich_saved_mailbox, user["id"], account_id,
+                    changed_ids_by_connection.get(account_id, []),
+                )
         log_timing("dashboard.database_sync", started, email_count=len(dashboard_items))
         return {
             "emails": dashboard_items,

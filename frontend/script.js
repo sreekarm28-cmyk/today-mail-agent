@@ -69,11 +69,12 @@ let activeUserId = null;
 let dashboardLoadedUserId = null;
 let gmailConnected = false;
 let gmailStatusChecked = false;
-let syncInFlight = false;
+let activeInboxSync = null;
 let lastSyncAt = 0;
 let autoSyncTimer = null;
 const MAX_GMAIL_ACCOUNTS = 2;
 const AUTO_SYNC_INTERVAL_MS = 30 * 1000;
+const SYNC_INBOX_POLL_MS = 2000;
 
 function accountFilterStorageKey(userId = activeUserId) {
   return userId ? `today-mail-account-filter:${userId}` : "";
@@ -124,6 +125,8 @@ async function initAppAuth() {
       const nextUserId = session?.user?.id || null;
       const userChanged = activeUserId !== nextUserId;
       if (userChanged) {
+        activeInboxSync?.abort();
+        activeInboxSync = null;
         emails = [];
         gmailAccounts = [];
         reminders = [];
@@ -367,31 +370,54 @@ async function connectGmail() {
   }
 }
 
-async function loadDatabaseEmails() {
-  const response = await apiFetch("/api/dashboard/emails");
+async function loadDatabaseEmails(signal) {
+  const requestUserId = activeUserId;
+  const response = await apiFetch("/api/dashboard/emails", { cache: "no-store", signal });
   const payload = await response.json();
   if (!response.ok) throw new Error(payload.detail || "Could not load saved emails.");
+  if (signal?.aborted || activeUserId !== requestUserId) return;
   emails = payload.emails || [];
   if (Array.isArray(payload.accounts)) gmailAccounts = payload.accounts;
   renderDashboard();
-  loadingState.hidden = true;
+  if (signal && !emails.length && !loadingState.hidden) {
+    emptyState.hidden = true;
+  } else {
+    loadingState.hidden = true;
+  }
 }
 
 async function syncEmails() {
-  if (syncInFlight || !gmailConnected) return;
-  syncInFlight = true;
+  if (activeInboxSync || !gmailConnected) return;
+  const controller = new AbortController();
+  activeInboxSync = controller;
+  const { signal } = controller;
   loadError.hidden = true;
   syncStatus.hidden = false;
   syncStatus.className = "sync-status";
-  syncStatus.textContent = emails.length ? "Refreshing saved inbox…" : "Loading your saved inbox…";
+  syncStatus.textContent = "Syncing Gmail…";
   if (!emails.length) {
     loadingState.hidden = false;
     emptyState.hidden = true;
   }
+  let checkingSavedEmails = false;
+  const pollTimer = window.setInterval(async () => {
+    if (signal.aborted || checkingSavedEmails || document.visibilityState !== "visible" || inboxView.hidden) return;
+    checkingSavedEmails = true;
+    try {
+      await loadDatabaseEmails(signal);
+    } catch {
+      // Keep the current inbox on screen and try again on the next tick.
+    } finally {
+      checkingSavedEmails = false;
+    }
+  }, SYNC_INBOX_POLL_MS);
+
   try {
-    const response = await apiFetch("/api/dashboard/sync", { method: "POST" });
+    const response = await apiFetch("/api/dashboard/sync", { method: "POST", signal });
     const payload = await response.json();
     if (!response.ok) throw new Error(payload.detail || "Could not refresh your saved inbox.");
+    if (signal.aborted) return;
+    // The sync response includes a fresh snapshot after Gmail and label updates.
     emails = payload.emails || [];
     if (Array.isArray(payload.accounts)) gmailAccounts = payload.accounts;
     renderDashboard();
@@ -400,6 +426,7 @@ async function syncEmails() {
     gmailStatus.textContent = "Gmail connected";
     connectionNote.textContent = "Gmail connected";
   } catch (error) {
+    if (signal.aborted) return;
     syncStatus.classList.add("has-error");
     syncStatus.textContent = emails.length
       ? "Could not refresh. Showing your saved emails."
@@ -409,8 +436,12 @@ async function syncEmails() {
       renderDashboard();
     }
   } finally {
-    loadingState.hidden = true;
-    syncInFlight = false;
+    window.clearInterval(pollTimer);
+    controller.abort();
+    if (activeInboxSync === controller) {
+      loadingState.hidden = true;
+      activeInboxSync = null;
+    }
   }
 }
 
@@ -422,11 +453,10 @@ async function startDashboard(userId) {
   emptyState.hidden = true;
   syncStatus.hidden = false;
   syncStatus.textContent = "Loading saved emails…";
-  const databaseLoad = loadDatabaseEmails().catch(() => {
-    emails = [];
-  });
+  const databaseLoad = loadDatabaseEmails().catch(() => {});
   const gmailStatusCheck = updateGmailStatus();
   await Promise.all([databaseLoad, gmailStatusCheck]);
+  if (dashboardLoadedUserId !== userId) return;
   syncStatus.textContent = emails.length
     ? "Showing your saved inbox…"
     : "Loading your mailbox…";

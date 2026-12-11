@@ -1,1 +1,7 @@
 
+.gcloudignore
+.git/
+#!include:.gitignore
+.venv/
+venv/
+.pytest_cache/
